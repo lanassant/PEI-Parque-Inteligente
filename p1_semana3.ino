@@ -110,10 +110,6 @@ bool wifiAntes = false;
 const bool MOSTRAR_LEITURAS_SENSORES = false;
 
 void iniciarWiFi() {
-  if (String(WIFI_NOME) == "MinhaNet" || String(WIFI_PASSWORD) == "eu2007sei") {
-    Serial.println("[Wi-Fi] Preencher nome e password.");
-    return;
-  }
   WiFi.mode(WIFI_STA); 
   WiFi.begin(WIFI_NOME, WIFI_PASSWORD); 
   ultimaTentativaWiFi = millis(); 
