@@ -1,5 +1,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 // =====================================================
@@ -134,6 +136,82 @@ void atualizarWiFi(unsigned long agora) {
     WiFi.reconnect(); 
     Serial.println("[Wi-Fi] A tentar novamente...");
   }
+}
+
+// =====================================================
+// Ubidots
+// =====================================================
+
+const char *UBIDOTS_TOKEN = "BBUS-sGj318ZY7BzoxFmkBBJVxwcF9YTnhv";
+const char *UBIDOTS_DISPOSITIVO = "parque-pei";
+
+const char *UBIDOTS_URL = "https://industrial.api.ubidots.com/api/v1.6/devices/";
+
+const unsigned long INTERVALO_PEDIDO_MS = 1500;
+const unsigned long INTERVALO_ENVIO_MS = 180000;
+const unsigned long INTERVALO_MIN_ENVIO_MS = 5000;
+const int TIMEOUT_HTTP_MS = 2000;
+unsigned long ultimoPedido = 0;
+unsigned long ultimoEnvio = 0;
+String ultimoEstadoEnviado = ""; 
+
+int pedidoHTTP(String caminho, String dados, String &resposta) {
+  WiFiClientSecure cliente; 
+  cliente.setInsecure(); // HTTPS sem verificar o certificado do servidor
+  cliente.setHandshakeTimeout(3); 
+  HTTPClient http; 
+  http.setConnectTimeout(TIMEOUT_HTTP_MS); 
+  http.setTimeout(TIMEOUT_HTTP_MS); 
+  String url = String(UBIDOTS_URL) + UBIDOTS_DISPOSITIVO + caminho;
+  if (!http.begin(cliente, url)) return -1; 
+  http.addHeader("X-Auth-Token", UBIDOTS_TOKEN); 
+  int codigo;
+  if (dados.length() == 0) {
+    codigo = http.GET(); 
+  } else {
+    http.addHeader("Content-Type", "application/json"); 
+    codigo = http.POST(dados); 
+  }
+  resposta = ""; 
+  if (codigo > 0) resposta = http.getString(); 
+  if (codigo < 200 || codigo >= 300) {
+    Serial.print("[HTTP] Erro: ");
+    Serial.println(codigo); 
+  }
+  http.end(); 
+  return codigo; 
+}
+
+void enviarEstadoApp(unsigned long agora) {
+  if (!tempoDecorreu(agora, ultimoEnvio, INTERVALO_MIN_ENVIO_MS)) return;
+  String dados = "{\"ocupados\":" + String(ocupados) +
+    ",\"estado-entrada\":" + String(int(estadoEntrada)) +
+    ",\"estado-saida\":" + String(int(estadoSaida)) + "" + "}";
+  if (dados == ultimoEstadoEnviado && !tempoDecorreu(agora, ultimoEnvio, INTERVALO_ENVIO_MS)) return;
+  String resposta;
+  int codigo = pedidoHTTP("/", dados, resposta); 
+  ultimoEnvio = millis(); 
+  if (codigo == 200 || codigo == 201) {
+    ultimoEstadoEnviado = dados; 
+    Serial.println("[Ubidots] Estado enviado.");
+  }
+}
+
+void atualizarApp(unsigned long agora) {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (!tempoDecorreu(agora, ultimoPedido, INTERVALO_PEDIDO_MS)) return;
+  enviarEstadoApp(agora);
+  ultimoPedido = millis();
+}
+
+bool podeConsultarRede(unsigned long agora) {
+  if (servosEmMovimento(agora)) return false;
+  if (digitalRead(IV_ENTRADA) == NIVEL_IV_ATIVO || digitalRead(IV_SAIDA) == NIVEL_IV_ATIVO) return false;
+  if (ivEntradaAtivo || ivSaidaAtivo) return false;
+  if (sonarValido && presente && altura > ALTURA_MAX_CM) return false;
+  if (estadoEntrada != FECHADA && estadoEntrada != REARMAR) return false;
+    if (estadoSaida != FECHADA && estadoSaida != REARMAR) return false;
+  return true;
 }
 
 // =====================================================
@@ -633,5 +711,7 @@ void loop() {
   atualizarLCD(millis());
   
   if (!servosEmMovimento(millis())) atualizarWiFi(millis());
+  
+  if (podeConsultarRede(millis())) atualizarApp(millis());
 
 }
