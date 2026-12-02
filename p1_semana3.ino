@@ -155,6 +155,93 @@ unsigned long ultimoPedido = 0;
 unsigned long ultimoEnvio = 0;
 String ultimoEstadoEnviado = ""; 
 
+bool modoManual = false;
+bool modoManualPedido = false;
+int ordemEntrada = -1; 
+int ordemSaida = -1;
+int proximaConsulta = 0; 
+bool passagemEntradaManual = false, passagemSaidaManual = false;
+bool livreEntradaManual = false, livreSaidaManual = false;
+unsigned long desdeLivreEntradaManual = 0, desdeLivreSaidaManual = 0;
+bool entradaBloqueada = false, saidaBloqueada = false;
+
+void atualizarModoManual(unsigned long agora) {
+  if (modoManualPedido == modoManual || servosEmMovimento(agora)) return;
+  if (!modoManualPedido && passagemEntradaManual) {
+    viuPassagemEntrada = true;
+    contouEntrada = false;
+  }
+  modoManual = modoManualPedido;
+
+  Serial.println(modoManual ? "[MODO OK] MANUAL ativo." : "[MODO OK] AUTOMATICO ativo.");
+  livreEntradaManual = false;
+  livreSaidaManual = false;
+  passagemEntradaManual = estadoEntrada == ABERTA && !contouEntrada && (ivEntradaAtivo || viuPassagemEntrada);
+  passagemSaidaManual = estadoSaida == ABERTA && !contouSaida && ivSaidaAtivo;
+  if (estadoEntrada != ABERTA) estadoEntrada = modoManual ? FECHADA : REARMAR;
+  if (estadoSaida != ABERTA) estadoSaida = modoManual ? FECHADA : REARMAR;
+  entradaBloqueada = false;
+  saidaBloqueada = false;
+}
+
+bool processarManual(bool entrada, unsigned long agora) {
+  Estado &estado = entrada ? estadoEntrada : estadoSaida;
+  unsigned long &inicio = entrada ? tempoInicioEntrada : tempoInicioSaida;
+  bool &passagem = entrada ? passagemEntradaManual : passagemSaidaManual;
+  bool &aContarLivre = entrada ? livreEntradaManual : livreSaidaManual;
+  unsigned long &livreDesde = entrada ? desdeLivreEntradaManual : desdeLivreSaidaManual;
+  bool &bloqueada = entrada ? entradaBloqueada : saidaBloqueada;
+  bool iv = entrada ? ivEntradaAtivo : ivSaidaAtivo;
+  int ordem = entrada ? ordemEntrada : ordemSaida;
+  bool viaLivre = entrada ? sonarValido && !presente && !iv : !iv;
+  bool podeAbrir = !entrada || (sonarValido && entradaAutorizada() && !(presente && altura > ALTURA_MAX_CM));
+  bool evento = false;
+  bloqueada = false;
+
+  if (estado == ABERTA) {
+    if (iv) passagem = true;
+    if (passagem && !iv && tempoDecorreu(agora, inicio, TEMPO_SERVO_MS)) {
+      passagem = false;
+      evento = true;
+      if (entrada) contouEntrada = true;
+      else contouSaida = true;
+    }
+
+    bool livre = viaLivreDurante(viaLivre, agora, TEMPO_LIVRE_MS, aContarLivre, livreDesde);
+    if (ordem == 0) {
+      bloqueada = !viaLivre;
+      if (livre && tempoDecorreu(agora, inicio, TEMPO_SERVO_MS)) {
+        estado = FECHAR;
+        inicio = agora;
+        aContarLivre = false;
+      }
+    }
+
+  } else if (estado == FECHAR) {
+    if (!viaLivre || ordem == 1) {
+      estado = ABERTA; 
+      inicio = agora;
+      aContarLivre = false;
+      bloqueada = !viaLivre;
+    } else if (tempoDecorreu(agora, inicio, TEMPO_SERVO_MS)) {
+      estado = FECHADA;
+    }
+
+  } else if (ordem == 1) {
+    bloqueada = !podeAbrir;
+    if (podeAbrir) {
+      estado = ABERTA;
+      inicio = agora;
+      passagem = false;
+      aContarLivre = false;
+      if (entrada) { contouEntrada = false; viuPassagemEntrada = false; }
+      else contouSaida = false;
+    }
+  }
+
+  return evento;
+}
+
 int pedidoHTTP(String caminho, String dados, String &resposta) {
   WiFiClientSecure cliente; 
   cliente.setInsecure(); // HTTPS sem verificar o certificado do servidor
@@ -186,7 +273,9 @@ void enviarEstadoApp(unsigned long agora) {
   if (!tempoDecorreu(agora, ultimoEnvio, INTERVALO_MIN_ENVIO_MS)) return;
   String dados = "{\"ocupados\":" + String(ocupados) +
     ",\"estado-entrada\":" + String(int(estadoEntrada)) +
-    ",\"estado-saida\":" + String(int(estadoSaida)) + "" + "}";
+    ",\"estado-saida\":" + String(int(estadoSaida)) + 
+    ",\"manual-ativo\":" + String(modoManual ? 1 : 0) +
+    ",\"comando-bloqueado\":" + String((entradaBloqueada || saidaBloqueada) ? 1 : 0) + "}";
   if (dados == ultimoEstadoEnviado && !tempoDecorreu(agora, ultimoEnvio, INTERVALO_ENVIO_MS)) return;
   String resposta;
   int codigo = pedidoHTTP("/", dados, resposta); 
@@ -197,11 +286,79 @@ void enviarEstadoApp(unsigned long agora) {
   }
 }
 
+int interpretarValor(String resposta) {
+  float valor;
+  char extra;
+  if (sscanf(resposta.c_str(), " %f %c", &valor, &extra) != 1) return -1;
+  if (valor == 0) return 0;
+  if (valor == 1) return 1;
+  return -1;
+}
+
+int lerValorApp(String variavel) {
+  String resposta;
+  int codigo = pedidoHTTP("/" + variavel + "/lv", "", resposta);
+  if (codigo != 200) return -1; 
+  int valor = interpretarValor(resposta);
+  if (valor == -1) Serial.println("[APP] Valor invalido; usar 0 ou 1.");
+  return valor;
+}
+
 void atualizarApp(unsigned long agora) {
+  if (WiFi.status() != WL_CONNECTED) {
+    ordemEntrada = -1; 
+    ordemSaida = -1;
+    modoManualPedido = modoManual; 
+    proximaConsulta = 0; 
+    return;
+  }
   if (WiFi.status() != WL_CONNECTED) return;
   if (!tempoDecorreu(agora, ultimoPedido, INTERVALO_PEDIDO_MS)) return;
-  enviarEstadoApp(agora);
-  ultimoPedido = millis();
+  int valor = -1;
+  if (proximaConsulta == 0) {
+    valor = lerValorApp("modo-manual");
+    if (valor != -1) {
+      modoManualPedido = valor == 1; 
+      if (!modoManualPedido) {
+        ordemEntrada = -1;
+        ordemSaida = -1;
+      }
+      proximaConsulta = modoManualPedido ? 1 : 3; 
+    }
+  } else if (proximaConsulta == 1) {
+    valor = lerValorApp("entrada-aberta");
+    if (valor != -1) {
+      if (ordemEntrada != valor) {
+        Serial.print("[APP] Entrada: ");
+        Serial.println(valor == 1 ? "abrir" : "fechar");
+      }
+      ordemEntrada = valor;
+      proximaConsulta = 2;
+    }
+  } else if (proximaConsulta == 2) {
+    valor = lerValorApp("saida-aberta");
+    if (valor != -1) {
+      if (ordemSaida != valor) {
+        Serial.print("[APP] Saida: ");
+        Serial.println(valor == 1 ? "abrir" : "fechar");
+      }
+      ordemSaida = valor;
+      proximaConsulta = 3;
+    }
+  } else {
+    enviarEstadoApp(agora);
+    proximaConsulta = 0;
+    valor = 0; 
+  }
+  if (valor == -1) { 
+    ordemEntrada = -1;
+    ordemSaida = -1;
+    modoManualPedido = modoManual;
+    proximaConsulta = 0;
+  }
+  ultimoPedido = millis(); 
+  livreEntradaManual = false; 
+  livreSaidaManual = false;
 }
 
 bool podeConsultarRede(unsigned long agora) {
@@ -209,8 +366,10 @@ bool podeConsultarRede(unsigned long agora) {
   if (digitalRead(IV_ENTRADA) == NIVEL_IV_ATIVO || digitalRead(IV_SAIDA) == NIVEL_IV_ATIVO) return false;
   if (ivEntradaAtivo || ivSaidaAtivo) return false;
   if (sonarValido && presente && altura > ALTURA_MAX_CM) return false;
-  if (estadoEntrada != FECHADA && estadoEntrada != REARMAR) return false;
+  if (!modoManual) {
+    if (estadoEntrada != FECHADA && estadoEntrada != REARMAR) return false;
     if (estadoSaida != FECHADA && estadoSaida != REARMAR) return false;
+  }
   return true;
 }
 
@@ -319,7 +478,7 @@ bool entradaAutorizada() {
 }
 
 // =====================================================
-// Contagem e LCD 
+// Contagem e LCD
 // =====================================================
 void atualizarContagem(bool entrou, bool saiu) {
   ocupados = ocupados + (entrou ? 1 : 0) - (saiu ? 1 : 0);
@@ -376,6 +535,11 @@ void atualizarLCD(unsigned long agora, bool antesDeAbrir = false) {
     linha2 = "permitida!";
   } else if (!servoEntradaOK || !servoSaidaOK) {
     linha1 = "Verificar servos";
+  
+  } else if (modoManual) {
+    linha1 = (entradaBloqueada || saidaBloqueada) ? "Comando bloqueado" : "Modo manual";
+    linha2 = "E:" + String(estadoEntrada == ABERTA ? "Aberta" : (estadoEntrada == FECHAR ? "Move" : "Fech."));
+    linha2 += " S:" + String(estadoSaida == ABERTA ? "Aberta" : (estadoSaida == FECHAR ? "Move" : "Fech."));
   } else if (estadoEntrada == RECUSADA) {
     linha1 = "Entrada recusada";
   } else if (sonarValido && estadoEntrada == ABERTA && !contouEntrada) {
@@ -472,7 +636,6 @@ bool processarEntrada(unsigned long agora) {
         contouEntrada = true;
         eventoConfirmado = true;
       }
-
       if (viaLivreDurante(contouEntrada ? !ivEntradaAtivo : viaLivre,
                           agora, TEMPO_LIVRE_MS, aContarLivre, livreDesde) &&
           tempoDecorreu(agora, tempoInicioEntrada, TEMPO_SERVO_MS) &&
@@ -683,18 +846,28 @@ void setup() {
 
 void loop() {
   unsigned long agora = millis();
-
   atualizarSensoresIV(agora);
   medirAltura(agora);
-
   agora = millis();
 
   bool entrou = false;
   bool saiu = false;
   Estado entradaAntes = estadoEntrada;
 
-  if (servoEntradaOK) entrou = processarEntrada(agora);
-  if (servoSaidaOK) saiu = processarSaida(agora);
+  if (WiFi.status() != WL_CONNECTED) {
+    ordemEntrada = -1;
+    ordemSaida = -1;
+    modoManualPedido = modoManual;
+    proximaConsulta = 0;
+  }
+  atualizarModoManual(agora);
+  if (modoManual) {
+    if (servoEntradaOK) entrou = processarManual(true, agora); 
+    if (servoSaidaOK) saiu = processarManual(false, agora); 
+  } else {
+    if (servoEntradaOK) entrou = processarEntrada(agora); 
+    if (servoSaidaOK) saiu = processarSaida(agora);
+  }
 
   if (entrou) Serial.println("[EVENTO] Passagem de entrada confirmada pelo sensor IV.");
   if (saiu) Serial.println("[EVENTO] Passagem de saida confirmada pelo sensor IV.");
